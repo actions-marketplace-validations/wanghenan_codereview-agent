@@ -1,13 +1,8 @@
 """Tests for cache functionality."""
 
-import json
 import tempfile
-import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
-from unittest.mock import MagicMock, patch
-
-import pytest
 
 from codereview.core.cache import CacheManager, FileReviewCache, VersionDetector
 
@@ -18,11 +13,10 @@ class TestFileReviewCache:
     def setup_method(self):
         """Set up test fixtures."""
         self.temp_dir = tempfile.mkdtemp()
-        self.cache = FileReviewCache(cache_ttl_days=7)
-        # Override cache directory for testing
-        self.cache.CACHE_DIR = Path(self.temp_dir) / ".codereview-agent/cache"
-        self.cache.FILE_CACHE_DIR = self.cache.CACHE_DIR / "file_reviews"
-        self.cache._ensure_cache_dir()
+        self.cache = FileReviewCache(
+            cache_ttl_days=7,
+            cache_dir=str(Path(self.temp_dir) / ".codereview-agent/cache")
+        )
 
     def teardown_method(self):
         """Clean up test fixtures."""
@@ -32,8 +26,8 @@ class TestFileReviewCache:
     def test_cache_initialization(self):
         """Test cache initialization."""
         assert self.cache.cache_ttl_days == 7
-        assert self.cache.CACHE_DIR.exists()
-        assert self.cache.FILE_CACHE_DIR.exists()
+        assert self.cache.cache_dir.exists()
+        assert self.cache.file_cache_dir.exists()
 
     def test_get_file_hash(self):
         """Test file hash generation."""
@@ -58,11 +52,10 @@ class TestFileReviewCache:
 
     def test_get_expired_cache(self):
         """Test getting expired cache returns None."""
-        # Save with very short TTL
-        cache = FileReviewCache(cache_ttl_days=0)
-        cache.CACHE_DIR = Path(self.temp_dir) / ".codereview-agent/cache"
-        cache.FILE_CACHE_DIR = cache.CACHE_DIR / "file_reviews"
-        cache._ensure_cache_dir()
+        cache = FileReviewCache(
+            cache_ttl_days=0,
+            cache_dir=str(Path(self.temp_dir) / ".codereview-agent/cache_expired")
+        )
 
         filename = "test.py"
         patch_content = "@@ diff"
@@ -70,7 +63,6 @@ class TestFileReviewCache:
 
         cache.save(filename, patch_content, result)
 
-        # Should be expired immediately
         cached = cache.get(filename, patch_content)
         assert cached is None
 
@@ -82,7 +74,6 @@ class TestFileReviewCache:
 
         self.cache.save(filename, patch_content, result)
 
-        # Try to get with different patch
         cached = self.cache.get(filename, "different diff")
         assert cached is None
 
@@ -103,11 +94,11 @@ class TestFileReviewCache:
         self.cache.save("test1.py", "diff1", {"issues": []})
         self.cache.save("test2.py", "diff2", {"issues": []})
 
-        assert len(list(self.cache.FILE_CACHE_DIR.glob("*.json"))) == 2
+        assert len(list(self.cache.file_cache_dir.glob("*.json"))) == 2
 
         self.cache.invalidate_all()
 
-        assert len(list(self.cache.FILE_CACHE_DIR.glob("*.json"))) == 0
+        assert len(list(self.cache.file_cache_dir.glob("*.json"))) == 0
 
     def test_get_stats(self):
         """Test cache statistics."""
@@ -120,6 +111,123 @@ class TestFileReviewCache:
         assert stats["valid"] == 2
         assert stats["expired"] == 0
 
+    def test_normalize_patch_removes_whitespace(self):
+        """Test that normalize_patch removes trailing whitespace."""
+        patch1 = """+    console.log('hello')
+-    console.log('world')
+"""
+        patch2 = """+console.log('hello')
+-console.log('world')
+"""
+        norm1 = self.cache._normalize_patch(patch1)
+        norm2 = self.cache._normalize_patch(patch2)
+        assert norm1 == norm2
+
+    def test_normalize_patch_removes_duplicates(self):
+        """Test that normalize_patch removes duplicate lines."""
+        patch = """+line1
++line1
++line2
+"""
+        norm = self.cache._normalize_patch(patch)
+        lines = norm.split("\n")
+        assert lines.count("+line1") == 1
+        assert "+line2" in lines
+
+    def test_normalize_patch_handles_empty(self):
+        """Test that normalize_patch handles empty patches."""
+        assert self.cache._normalize_patch("") == ""
+        assert self.cache._normalize_patch(None) == ""
+
+    def test_normalize_patch_keeps_hunk_headers(self):
+        """Test that normalize_patch keeps hunk headers."""
+        patch = """@@ -1,5 +1,5 @@
++    console.log('hello')
+-    console.log('world')
+"""
+        norm = self.cache._normalize_patch(patch)
+        assert "@@ -1,5 +1,5 @@" in norm
+
+    def test_namespace_affects_cache_key(self):
+        """Different namespaces must produce different cache keys.
+
+        Regression: previously the key depended only on filename + patch, so
+        switching the LLM model or updating rules silently returned a stale
+        review. The namespace (model + rules hash) now folds into the key.
+        """
+        temp_dir = tempfile.mkdtemp()
+        try:
+            cache_a = FileReviewCache(
+                cache_ttl_days=7,
+                cache_dir=str(Path(temp_dir) / "a"),
+                cache_namespace="gpt-4o:r1",
+            )
+            cache_b = FileReviewCache(
+                cache_ttl_days=7,
+                cache_dir=str(Path(temp_dir) / "b"),
+                cache_namespace="glm-4-flash:r1",
+            )
+
+            filename = "src/auth.py"
+            patch = "@@ -1 +1 @@\n+secret = 'x'"
+            result = {"risk_level": "high"}
+
+            cache_a.save(filename, patch, result)
+
+            # Same filename+patch but a different namespace -> no hit.
+            assert cache_b.get(filename, patch) is None
+            # Same namespace -> hit.
+            assert cache_a.get(filename, patch) is not None
+        finally:
+            import shutil
+
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_default_namespace_backward_compat(self):
+        """Omitting cache_namespace keeps the legacy 'default' behavior."""
+        temp_dir = tempfile.mkdtemp()
+        try:
+            legacy = FileReviewCache(
+                cache_ttl_days=7,
+                cache_dir=str(Path(temp_dir) / "legacy"),
+            )
+            assert legacy.cache_namespace == "default"
+
+            filename = "lib.py"
+            patch = "@@ -1 +1 @@\n+x = 1"
+            legacy.save(filename, patch, {"risk_level": "low"})
+            # Round-trip works under the default namespace.
+            assert legacy.get(filename, patch) == {"risk_level": "low"}
+        finally:
+            import shutil
+
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_corrupt_cache_file_logs_debug(self, caplog):
+        """A corrupt cache file must be logged at debug (not silently swallowed)."""
+        import logging
+
+        caplog.set_level(logging.DEBUG, logger="codereview.core.cache")
+
+        temp_dir = tempfile.mkdtemp()
+        try:
+            cache = FileReviewCache(
+                cache_ttl_days=7,
+                cache_dir=str(Path(temp_dir) / "corrupt"),
+            )
+            # Write a corrupt JSON file where a review cache is expected.
+            target = cache.file_cache_dir / "bad.py.json"
+            target.write_text("{ this is not valid json")
+
+            stats = cache.get_stats()
+            # Corrupt file counts as expired, but crucially a debug log emitted.
+            assert stats["total"] == 1
+            assert any("cache" in rec.message.lower() for rec in caplog.records)
+        finally:
+            import shutil
+
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
 
 class TestCacheManager:
     """Test CacheManager class."""
@@ -127,10 +235,10 @@ class TestCacheManager:
     def setup_method(self):
         """Set up test fixtures."""
         self.temp_dir = tempfile.mkdtemp()
-        self.cache_manager = CacheManager(cache_ttl_days=7)
-        self.cache_manager.CACHE_DIR = Path(self.temp_dir) / ".codereview-agent/cache"
-        self.cache_manager.CACHE_FILE = self.cache_manager.CACHE_DIR / "project-context.json"
-        self.cache_manager._ensure_cache_dir()
+        self.cache_manager = CacheManager(
+            cache_ttl_days=7,
+            cache_dir=str(Path(self.temp_dir) / ".codereview-agent/cache")
+        )
 
     def teardown_method(self):
         """Clean up test fixtures."""
@@ -141,28 +249,29 @@ class TestCacheManager:
         """Test cache manager initialization."""
         assert self.cache_manager.cache_ttl_days == 7
         assert self.cache_manager.file_cache is not None
-        assert self.cache_manager.CACHE_DIR.exists()
+        assert self.cache_manager.cache_dir.exists()
 
     def test_get_cache_path(self):
         """Test getting cache path."""
         path = self.cache_manager.get_cache_path()
-        assert path == self.cache_manager.CACHE_FILE
+        assert path == self.cache_manager.cache_file
 
     def test_save_and_load(self):
         """Test saving and loading project context."""
-        # Create mock project context
-        mock_context = MagicMock()
-        mock_context.analyzed_at = datetime.now().isoformat()
-        mock_context.model_dump.return_value = {
-            "project_name": "test-project",
-            "analyzed_at": datetime.now().isoformat(),
-        }
+        from codereview.models import ProjectContext
 
-        self.cache_manager.save(mock_context)
+        ctx = ProjectContext(
+            tech_stack=["python"],
+            language="python",
+            critical_paths=[],
+            analyzed_at=datetime.now().isoformat(),
+        )
+
+        self.cache_manager.save(ctx)
         loaded = self.cache_manager.load()
 
-        # Cache file should exist
-        assert self.cache_manager.CACHE_FILE.exists()
+        assert self.cache_manager.cache_file.exists()
+        assert loaded is not None
 
     def test_load_no_cache(self):
         """Test loading when no cache exists."""
@@ -171,15 +280,20 @@ class TestCacheManager:
 
     def test_invalidate(self):
         """Test cache invalidation."""
-        mock_context = MagicMock()
-        mock_context.analyzed_at = datetime.now().isoformat()
-        mock_context.model_dump.return_value = {}
+        from codereview.models import ProjectContext
 
-        self.cache_manager.save(mock_context)
-        assert self.cache_manager.CACHE_FILE.exists()
+        ctx = ProjectContext(
+            tech_stack=["python"],
+            language="python",
+            critical_paths=[],
+            analyzed_at=datetime.now().isoformat(),
+        )
+
+        self.cache_manager.save(ctx)
+        assert self.cache_manager.cache_file.exists()
 
         self.cache_manager.invalidate()
-        assert not self.cache_manager.CACHE_FILE.exists()
+        assert not self.cache_manager.cache_file.exists()
 
     def test_get_cache_info_no_cache(self):
         """Test getting cache info when no cache exists."""
@@ -190,20 +304,17 @@ class TestCacheManager:
         """Test cache validity check."""
         assert self.cache_manager.is_valid() is False
 
-        # Save a mock context
-        mock_context = MagicMock()
-        mock_context.analyzed_at = datetime.now().isoformat()
-        mock_context.model_dump.return_value = {
-            "project_name": "test",
-            "analyzed_at": datetime.now().isoformat(),
-        }
+        from codereview.models import ProjectContext
 
-        self.cache_manager.save(mock_context)
-        
-        # After saving, should still be False because the mock model
-        # doesn't match the expected ProjectContext structure
-        # Just verify the cache file was created
-        assert self.cache_manager.CACHE_FILE.exists()
+        ctx = ProjectContext(
+            tech_stack=["python"],
+            language="python",
+            critical_paths=[],
+            analyzed_at=datetime.now().isoformat(),
+        )
+
+        self.cache_manager.save(ctx)
+        assert self.cache_manager.cache_file.exists()
 
 
 class TestVersionDetector:

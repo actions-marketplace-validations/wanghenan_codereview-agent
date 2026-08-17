@@ -10,7 +10,9 @@ import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
+
+from codereview.core.path_matcher import ExcludeMatcher
 
 logger = logging.getLogger(__name__)
 
@@ -169,9 +171,11 @@ def register_analyzer(language: str) -> callable:
     Returns:
         Decorator function
     """
+
     def decorator(cls: type[BaseLanguageAnalyzer]) -> type[BaseLanguageAnalyzer]:
         _LANGUAGE_ANALYZERS[language] = cls
         return cls
+
     return decorator
 
 
@@ -188,6 +192,7 @@ def get_analyzer(language: str) -> Optional[BaseLanguageAnalyzer]:
         # Try to import the language module
         try:
             import importlib
+
             importlib.import_module(f"codereview.core.languages.{language}")
         except ImportError:
             pass
@@ -266,14 +271,14 @@ def analyze_file(
 
 
 # Import all language analyzers to register them
-from codereview.core.languages import (
-    go,
-    java,
-    rust,
-    cpp,
-    php,
-    ruby,
-    csharp,
+from codereview.core.languages import (  # noqa: F401,E402,I001
+    cpp as cpp,
+    csharp as csharp,
+    go as go,
+    java as java,
+    php as php,
+    ruby as ruby,
+    rust as rust,
 )
 
 
@@ -328,18 +333,17 @@ def analyze_directory(
     Returns:
         List of analysis results
     """
-    import fnmatch
-
     exclude_patterns = exclude_patterns or []
+    matcher = ExcludeMatcher(exclude_patterns)
     files = []
 
     for file_path in directory.rglob("*"):
         if not file_path.is_file():
             continue
 
-        # Check if file matches exclude patterns
+        # Check if file matches exclude patterns (gitignore semantics)
         file_str = str(file_path)
-        if any(fnmatch.fnmatch(file_str, pattern) for pattern in exclude_patterns):
+        if matcher.matches(file_str):
             continue
 
         # Check extension filter

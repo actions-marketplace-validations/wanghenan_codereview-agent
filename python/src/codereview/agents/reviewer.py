@@ -9,43 +9,96 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any, Optional
 
-from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import JsonOutputParser
-from langgraph.graph import StateGraph, END
+from langchain_core.prompts import ChatPromptTemplate
+from langgraph.graph import END, StateGraph
+from tqdm import tqdm
 
+from codereview.core.path_matcher import ExcludeMatcher
 from codereview.models import (
     Config,
     DiffEntry,
     FileIssue,
     FileReview,
     ProjectContext,
-    RiskLevel,
     ReviewConclusion,
     ReviewResult,
+    RiskLevel,
 )
 
 logger = logging.getLogger(__name__)
 
 # Try to import rule engine
 try:
-    from codereview.rules import RuleEngine, create_rule_engine
+    from codereview.rules import RuleEngine, create_rule_engine  # noqa: F401
+
     RULES_AVAILABLE = True
 except ImportError:
     RULES_AVAILABLE = False
     logger.warning("Rule engine not available, skipping static analysis")
 
 
-# State for the review agent
-class ReviewState(dict):
-    """State for code review agent."""
+def _extract_balanced_object(text: str) -> Optional[str]:
+    """Extract the first balanced ``{...}`` JSON object from ``text``.
+
+    Scans for an opening ``{`` and tracks brace depth to arbitrary nesting,
+    ignoring braces inside string literals (handling ``\\"`` escapes). Returns
+    the substring of the first object whose braces balance, or ``None``.
+
+    Unlike a fixed-depth regex this handles deeply nested objects correctly,
+    e.g. ``{"a":{"b":{"c":1}}}``.
+
+    Args:
+        text: Text that may contain a JSON object.
+
+    Returns:
+        The balanced object substring, or None.
+    """
+    start = -1
+    depth = 0
+    in_string = False
+    escape = False
+
+    for i, ch in enumerate(text):
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and start != -1:
+                    return text[start : i + 1]
+
+    return None
+
+
+# State for the review orchestrator graph
+class OrchestratorState(dict):
+    """State for the review orchestrator graph."""
 
     config: Config
     diff_entries: list[DiffEntry]
-    project_context: ProjectContext
-    results: list[FileReview] = []
+    project_context: ProjectContext | None = None
+    file_reviews: list[FileReview] = []
+    conclusion: ReviewConclusion | None = None
+    confidence: float = 0.0
+    summary: str = ""
     review_complete: bool = False
 
 
@@ -91,8 +144,52 @@ Guidelines:
 - HIGH risk: Security vulnerabilities, hardcoded secrets, auth issues, breaking changes
 - MEDIUM risk: Code smells, potential bugs, maintainability issues
 - LOW risk: Style issues, minor improvements
+- risk_level must be exactly "high", "medium", or "low"
+- issues must always be a list (empty [] if no issues)
+- Be strict but fair. Focus on real issues, not style preferences.
 
-Be strict but fair. Focus on real issues, not style preferences."""
+## Examples
+
+### Example 1 - High Risk (SQL Injection)
+Input: A diff adding string concatenation in a SQL query
+Output:
+{{
+    "risk_level": "high",
+    "issues": [
+        {{
+            "line_number": 42,
+            "risk_level": "high",
+            "description": "SQL injection vulnerability: user input directly concatenated into SQL query",
+            "suggestion": "Use parameterized queries: cursor.execute('SELECT * FROM users WHERE id = %s', (user_id,))"
+        }}
+    ],
+    "summary": "Critical SQL injection vulnerability found in database query"
+}}
+
+### Example 2 - Medium Risk (Missing Error Handling)
+Input: A diff adding a try block with an empty except
+Output:
+{{
+    "risk_level": "medium",
+    "issues": [
+        {{
+            "line_number": 15,
+            "risk_level": "medium",
+            "description": "Empty except clause silently swallows all exceptions",
+            "suggestion": "Catch specific exceptions and log them: except ValueError as e: logger.error(...)"
+        }}
+    ],
+    "summary": "Poor error handling that may hide runtime issues"
+}}
+
+### Example 3 - Low Risk (Naming Convention)
+Input: A diff with inconsistent variable naming
+Output:
+{{
+    "risk_level": "low",
+    "issues": [],
+    "summary": "Clean change with no significant issues found"
+}}"""
 
 
 class ReviewAgent:
@@ -105,8 +202,6 @@ class ReviewAgent:
         project_context: ProjectContext,
         rule_engine: Optional[Any] = None,
         file_cache: Optional[Any] = None,
-        max_concurrency: int = 5,
-        timeout_seconds: float = 30.0,
     ):
         """Initialize review agent.
 
@@ -116,16 +211,20 @@ class ReviewAgent:
             project_context: Pre-analyzed project context
             rule_engine: Optional rule engine for static analysis
             file_cache: Optional file-level review cache
-            max_concurrency: Maximum concurrent file reviews
-            timeout_seconds: Timeout for each file review
         """
         self.config = config
         self.llm = llm
         self.project_context = project_context
         self.rule_engine = rule_engine
         self.file_cache = file_cache
-        self.max_concurrency = max_concurrency
-        self.timeout_seconds = timeout_seconds
+        self.max_concurrency = config.max_concurrency
+        self.timeout_seconds = config.timeout_seconds
+
+        # Pre-compile exclude patterns once (gitignore semantics via pathspec)
+        self._exclude_matcher = ExcludeMatcher(config.exclude_patterns)
+
+        # Pre-compute a compact project context summary to reduce token usage
+        self._context_summary = self._build_context_summary()
 
     async def review_files(self, diff_entries: list[DiffEntry]) -> list[FileReview]:
         """Review multiple files with parallel processing.
@@ -138,15 +237,17 @@ class ReviewAgent:
         """
         results = []
         semaphore = asyncio.Semaphore(self.max_concurrency)
+        max_retries = 3
 
-        async def review_with_semaphore(entry: DiffEntry) -> Optional[FileReview]:
+        async def review_with_semaphore(entry: DiffEntry) -> tuple[DiffEntry, Optional[FileReview]]:
             async with semaphore:
-                return await self._review_file(entry)
+                result = await self._review_file_with_retry(entry, max_retries=max_retries)
+                return (entry, result)
 
         # Check for cached results first
         tasks = []
         cached_results = {}
-        
+
         for entry in diff_entries:
             # Skip excluded patterns
             if self._should_exclude(entry.filename):
@@ -162,38 +263,133 @@ class ReviewAgent:
 
             tasks.append(review_with_semaphore(entry))
 
-        # Run remaining reviews in parallel
+        total = len(tasks)
+
         if tasks:
-            reviews = await asyncio.gather(*tasks, return_exceptions=True)
-            
-            for review in reviews:
-                if isinstance(review, Exception):
-                    logger.error(f"Review failed: {review}")
-                    continue
-                if review:
-                    results.append(review)
-                    
-                    # Cache the result
-                    if self.file_cache and review.file_path and entry.patch:
-                        self.file_cache.save(
-                            review.file_path, 
-                            entry.patch, 
-                            review.model_dump()
-                        )
+            # tqdm wraps the async iterator from as_completed so the bar
+            # advances exactly once per completion (no double counting).
+            disable = len(tasks) <= 1 or bool(os.getenv("TQDM_DISABLE"))
+            with tqdm(
+                asyncio.as_completed(tasks),
+                total=total,
+                desc="Reviewing",
+                unit="file",
+                disable=disable,
+            ) as pbar:
+                for coro in pbar:
+                    try:
+                        entry, review = await coro
+                    except Exception as e:
+                        # Defensive: _review_file_with_retry already degrades
+                        # to a FileReview on failure, but guard against any
+                        # exception that escapes it so one bad file cannot
+                        # abort the whole batch.
+                        logger.error(f"Review task failed unexpectedly: {e}")
+                        pbar.update(1)
+                        continue
+
+                    pbar.update(1)
+                    short = entry.filename[:30] if entry.filename else "unknown"
+                    pbar.set_postfix(file=short)
+
+                    if review:
+                        results.append(review)
+
+                        # Cache the result
+                        if self.file_cache and review.file_path and entry.patch:
+                            self.file_cache.save(
+                                review.file_path, entry.patch, review.model_dump()
+                            )
 
         # Add cached results
         results.extend(cached_results.values())
 
+        # Log completion
+        if total > 0:
+            logger.info(f"✅ Review complete: {len(results)}/{total} files reviewed")
+
         return results
 
-    def _should_exclude(self, filename: str) -> bool:
-        """Check if file should be excluded from review."""
-        import fnmatch
+    async def _review_file_with_retry(
+        self, entry: DiffEntry, max_retries: int = 3
+    ) -> Optional[FileReview]:
+        """Review a single file with retry logic.
 
-        for pattern in self.config.exclude_patterns:
-            if fnmatch.fnmatch(filename, pattern):
-                return True
-        return False
+        Args:
+            entry: File diff entry
+            max_retries: Maximum number of retry attempts
+
+        Returns:
+            File review result or None if all retries failed
+        """
+        last_error = None
+
+        for attempt in range(max_retries):
+            try:
+                result = await self._review_file(entry)
+                if attempt > 0:
+                    logger.info(f"Retry succeeded for {entry.filename} on attempt {attempt + 1}")
+                return result
+            except Exception as e:
+                last_error = e
+                if attempt < max_retries - 1:
+                    wait_time = 2**attempt  # Exponential backoff: 1, 2, 4 seconds
+                    logger.warning(
+                        f"Review failed for {entry.filename} (attempt {attempt + 1}/{max_retries}): {e}. "
+                        f"Retrying in {wait_time}s..."
+                    )
+                    await asyncio.sleep(wait_time)
+                else:
+                    logger.error(
+                        f"Review failed for {entry.filename} after {max_retries} attempts: {e}"
+                    )
+
+        # All retries failed, return a degraded result
+        return FileReview(
+            file_path=entry.filename,
+            risk_level=RiskLevel.MEDIUM,
+            changes=f"+{entry.additions}, -{entry.deletions}",
+            issues=[
+                FileIssue(
+                    file_path=entry.filename,
+                    risk_level=RiskLevel.MEDIUM,
+                    description=f"Review failed after {max_retries} attempts: {last_error}",
+                    suggestion="Consider reviewing this file manually or breaking it into smaller changes",
+                )
+            ],
+        )
+
+    def _build_context_summary(self) -> str:
+        """Build a compact project context summary to reduce token usage.
+
+        Instead of sending the full JSON dump of project_context every time,
+        send only the essential fields.
+
+        Returns:
+            Compact context string
+        """
+        ctx = self.project_context
+        parts = []
+
+        if ctx.language:
+            parts.append(f"Language: {ctx.language}")
+        if ctx.tech_stack:
+            parts.append(f"Tech stack: {', '.join(ctx.tech_stack[:5])}")
+        if ctx.frameworks:
+            parts.append(f"Frameworks: {', '.join(ctx.frameworks[:5])}")
+        if ctx.code_style:
+            parts.append(f"Code style: {ctx.code_style}")
+
+        return "\n".join(parts) if parts else "General project"
+
+    def _should_exclude(self, filename: str) -> bool:
+        """Check if file should be excluded from review.
+
+        Uses gitignore-style matching (recursive ``**``, ``!`` negation,
+        directory anchoring) so documented patterns like ``dist/**`` and
+        ``node_modules/**`` behave as users expect.
+        """
+        return self._exclude_matcher.matches(filename)
 
     async def _review_file(self, entry: DiffEntry) -> FileReview:
         """Review a single file with timeout handling.
@@ -208,8 +404,7 @@ class ReviewAgent:
         static_issues = []
         if self.rule_engine and entry.patch:
             static_issues = self.rule_engine.detect_in_diff(
-                entry.patch, 
-                language=self._detect_language(entry.filename)
+                entry.patch, language=self._detect_language(entry.filename)
             )
 
         # Build static results summary for prompt
@@ -224,12 +419,12 @@ class ReviewAgent:
 
         try:
             # Run with timeout
-            result = await asyncio.wait_for(
+            raw_result = await asyncio.wait_for(
                 chain.ainvoke(
                     {
-                        "project_context": json.dumps(self.project_context.model_dump(), indent=2),
-                        "critical_paths": "\n".join(self.project_context.critical_paths),
-                        "exclude_patterns": "\n".join(self.config.exclude_patterns),
+                        "project_context": self._context_summary,
+                        "critical_paths": "\n".join(self.project_context.critical_paths[:10]),
+                        "exclude_patterns": "\n".join(self.config.exclude_patterns[:5]),
                         "static_results": static_results,
                         "filename": entry.filename,
                         "status": entry.status,
@@ -238,8 +433,24 @@ class ReviewAgent:
                         "patch": entry.patch or "No diff available",
                     }
                 ),
-                timeout=self.timeout_seconds
+                timeout=self.timeout_seconds,
             )
+
+            # If JsonOutputParser returned None or invalid, try to repair
+            result = raw_result if isinstance(raw_result, dict) else self._repair_json_output(raw_result)
+
+            if result is None:
+                raise ValueError("Failed to parse LLM output as JSON")
+
+            # Normalize risk_level values
+            raw_risk = result.get("risk_level", "low")
+            if isinstance(raw_risk, str):
+                raw_risk = raw_risk.lower()
+            result["risk_level"] = raw_risk if raw_risk in ("high", "medium", "low") else "low"
+
+            # Ensure issues is a list
+            if not isinstance(result.get("issues"), list):
+                result["issues"] = []
 
             # Parse result into FileReview
             issues = [
@@ -281,33 +492,92 @@ class ReviewAgent:
             )
 
         except asyncio.TimeoutError:
-            logger.warning(f"Review timed out for {entry.filename}")
-            # Return a basic review on timeout
-            return FileReview(
-                file_path=entry.filename,
-                risk_level=RiskLevel.MEDIUM,
-                changes=f"+{entry.additions}, -{entry.deletions}",
-                issues=[FileIssue(
-                    file_path=entry.filename,
-                    risk_level=RiskLevel.MEDIUM,
-                    description="Review timed out, manual review recommended",
-                    suggestion="Consider reviewing this file manually or breaking it into smaller changes"
-                )],
-            )
-        except Exception as e:
-            logger.error(f"Review failed for {entry.filename}: {e}")
-            # Return a basic review on error
-            return FileReview(
-                file_path=entry.filename,
-                risk_level=RiskLevel.LOW,
-                changes=f"+{entry.additions}, -{entry.deletions}",
-                issues=[],
-            )
+            # Re-raise timeout so retry logic can handle it
+            raise
+        except Exception:
+            # Re-raise other exceptions so retry logic can handle them
+            raise
+
+    @staticmethod
+    def _repair_json_output(raw: Any) -> Optional[dict]:
+        """Try to extract valid JSON from malformed LLM output.
+
+        Handles common cases:
+        - LLM wraps JSON in markdown code blocks
+        - Extra text before/after the JSON
+        - Truncated JSON
+
+        Args:
+            raw: Raw LLM output (may be string, dict, or other)
+
+        Returns:
+            Parsed dict or None if unrepairable
+        """
+        if isinstance(raw, dict):
+            return raw
+
+        text = str(raw) if raw is not None else ""
+        if not text.strip():
+            return None
+
+        # Try to find JSON block in text
+        import re
+
+        # Match markdown code blocks first: ```json ... ``` or ``` ... ```
+        code_block = re.search(r"```(?:json)?\s*\n?(.*?)\n?\s*```", text, re.DOTALL)
+        if code_block:
+            try:
+                return json.loads(code_block.group(1))
+            except json.JSONDecodeError:
+                pass
+
+        # Extract the outermost balanced JSON object via a brace-counting
+        # scan. The previous regex handled only a single nesting level and
+        # silently truncated deeply-nested objects; the scan below supports
+        # arbitrary depth and respects string literals so braces inside
+        # strings don't confuse the counter.
+        extracted = _extract_balanced_object(text)
+        if extracted is not None:
+            try:
+                return json.loads(extracted)
+            except json.JSONDecodeError:
+                pass
+
+        return None
 
     def _build_prompt(self, entry: DiffEntry) -> ChatPromptTemplate:
-        """Build prompt for file review."""
+        """Build prompt for file review.
+
+        If config.custom_prompt_path is set and valid, loads template from file.
+        Otherwise falls back to default REVIEW_SYSTEM_PROMPT.
+
+        Template variables supported:
+        - {project_context}: Project context from analysis
+        - {critical_paths}: List of critical paths
+        - {exclude_patterns}: List of exclude patterns
+        - {static_results}: Static analysis results
+        - {filename}: Current file being reviewed
+        - {status}: File status (added/modified/deleted)
+        - {additions}: Number of lines added
+        - {deletions}: Number of lines deleted
+        - {patch}: The actual diff patch
+        """
+        prompt_template = REVIEW_SYSTEM_PROMPT
+
+        # Check for custom prompt path
+        if self.config.custom_prompt_path:
+            custom_path = Path(self.config.custom_prompt_path)
+            if custom_path.exists() and custom_path.is_file():
+                try:
+                    prompt_template = custom_path.read_text(encoding="utf-8")
+                    logger.info(f"Using custom prompt from {custom_path}")
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to load custom prompt {custom_path}: {e}, using default"
+                    )
+
         return ChatPromptTemplate.from_messages(
-            [("system", REVIEW_SYSTEM_PROMPT), ("user", """Review this code change.""")]
+            [("system", prompt_template), ("user", """Review this code change.""")]
         )
 
     def _is_critical_path(self, filename: str) -> bool:
@@ -347,42 +617,9 @@ class ReviewAgent:
         }
         return language_map.get(ext)
 
-    def create_graph(self) -> StateGraph:
-        """Create LangGraph for review workflow.
-
-        Returns:
-            Compiled LangGraph
-        """
-        workflow = StateGraph(ReviewState)
-
-        # Add nodes
-        workflow.add_node("review_file", self._node_review_file)
-        workflow.add_node("aggregate_results", self._node_aggregate)
-
-        # Set entry point
-        workflow.set_entry_point("review_file")
-
-        # Add edges
-        workflow.add_edge("review_file", "aggregate_results")
-        workflow.add_edge("aggregate_results", END)
-
-        return workflow.compile()
-
-    async def _node_review_file(self, state: ReviewState) -> ReviewState:
-        """Node: Review a single file."""
-        entry = state["diff_entries"][0]  # Process first entry
-        review = await self._review_file(entry)
-        state["results"] = [review]
-        return state
-
-    async def _node_aggregate(self, state: ReviewState) -> ReviewState:
-        """Node: Aggregate results."""
-        state["review_complete"] = True
-        return state
-
 
 class ReviewOrchestrator:
-    """Orchestrate the complete review process."""
+    """Orchestrate the complete review process using LangGraph."""
 
     def __init__(
         self,
@@ -404,19 +641,32 @@ class ReviewOrchestrator:
         self.rule_engine = rule_engine
         self.file_cache = file_cache
 
-    async def run_review(
-        self, diff_entries: list[DiffEntry], project_context: ProjectContext | None = None
-    ) -> ReviewResult:
-        """Run complete review process.
-
-        Args:
-            diff_entries: List of file diffs
-            project_context: Optional pre-analyzed context
+    def create_graph(self) -> StateGraph:
+        """Create LangGraph for the full review workflow.
 
         Returns:
-            Complete review result
+            Compiled LangGraph
         """
-        # Use default context if not provided
+        workflow = StateGraph(OrchestratorState)
+
+        # Add nodes
+        workflow.add_node("prepare_context", self._node_prepare_context)
+        workflow.add_node("review_files", self._node_review_files)
+        workflow.add_node("calculate_result", self._node_calculate_result)
+
+        # Set entry point
+        workflow.set_entry_point("prepare_context")
+
+        # Add edges
+        workflow.add_edge("prepare_context", "review_files")
+        workflow.add_edge("review_files", "calculate_result")
+        workflow.add_edge("calculate_result", END)
+
+        return workflow.compile()
+
+    async def _node_prepare_context(self, state: OrchestratorState) -> dict:
+        """Node: Prepare project context if not provided."""
+        project_context = state.get("project_context")
         if project_context is None:
             from datetime import datetime
 
@@ -426,8 +676,13 @@ class ReviewOrchestrator:
                 critical_paths=self.config.critical_paths,
                 analyzed_at=datetime.now().isoformat(),
             )
+        return {"project_context": project_context}
 
-        # Create review agent with rule engine and file cache
+    async def _node_review_files(self, state: OrchestratorState) -> dict:
+        """Node: Review all diff files."""
+        project_context = state["project_context"]
+        diff_entries = state["diff_entries"]
+
         agent = ReviewAgent(
             self.config,
             self.llm,
@@ -436,20 +691,50 @@ class ReviewOrchestrator:
             file_cache=self.file_cache,
         )
 
-        # Review files
         file_reviews = await agent.review_files(diff_entries)
+        return {"file_reviews": file_reviews}
 
-        # Calculate conclusion and confidence
+    async def _node_calculate_result(self, state: OrchestratorState) -> dict:
+        """Node: Calculate conclusion, confidence, and summary."""
+        file_reviews = state["file_reviews"]
         conclusion, confidence = self._calculate_result(file_reviews)
-
-        # Generate summary
         summary = self._generate_summary(file_reviews)
+        return {
+            "conclusion": conclusion,
+            "confidence": confidence,
+            "summary": summary,
+            "review_complete": True,
+        }
+
+    async def run_review(
+        self, diff_entries: list[DiffEntry], project_context: ProjectContext | None = None
+    ) -> ReviewResult:
+        """Run complete review process using LangGraph.
+
+        Args:
+            diff_entries: List of file diffs
+            project_context: Optional pre-analyzed context
+
+        Returns:
+            Complete review result
+        """
+        graph = self.create_graph()
+
+        initial_state = OrchestratorState(
+            config=self.config,
+            diff_entries=diff_entries,
+            project_context=project_context,
+            file_reviews=[],
+            review_complete=False,
+        )
+
+        result_state = await graph.ainvoke(initial_state)
 
         return ReviewResult(
-            conclusion=conclusion,
-            confidence=confidence,
-            files_reviewed=file_reviews,
-            summary=summary,
+            conclusion=result_state["conclusion"],
+            confidence=result_state["confidence"],
+            files_reviewed=result_state["file_reviews"],
+            summary=result_state["summary"],
         )
 
     def _calculate_result(self, file_reviews: list[FileReview]) -> tuple[ReviewConclusion, float]:

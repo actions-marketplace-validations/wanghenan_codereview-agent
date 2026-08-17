@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 from codereview.models import ProjectContext
 
@@ -24,22 +24,82 @@ except ImportError:
 class FileReviewCache:
     """Cache for individual file review results to enable incremental review."""
 
-    CACHE_DIR = Path(".codereview-agent/cache")
-    FILE_CACHE_DIR = CACHE_DIR / "file_reviews"
-
-    def __init__(self, cache_ttl_days: int = 7):
+    def __init__(
+        self,
+        cache_ttl_days: int = 7,
+        cache_dir: str = ".codereview-agent/cache",
+        cache_namespace: str = "default",
+    ):
         """Initialize file review cache.
 
         Args:
             cache_ttl_days: Cache time-to-live in days
+            cache_dir: Directory for cache storage
+            cache_namespace: Namespace folded into the cache key so that a
+                change of LLM model or rule-set invalidates stale reviews.
+                Defaults to ``"default"`` for backward compatibility.
         """
         self.cache_ttl_days = cache_ttl_days
+        self.cache_dir = Path(cache_dir)
+        self.cache_namespace = cache_namespace
+        self.file_cache_dir = self.cache_dir / "file_reviews"
         self._ensure_cache_dir()
 
     def _ensure_cache_dir(self) -> None:
         """Ensure cache directories exist."""
-        self.CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        self.FILE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.file_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def _normalize_patch(self, patch: str) -> str:
+        """Normalize patch for consistent hashing.
+
+        Extracts semantic content of a diff, ignoring:
+        - Trailing whitespace
+        - Duplicate content lines
+        - Empty lines
+        - Whitespace-only formatting changes
+
+        This ensures that semantically identical patches (even with different
+        whitespace) will produce the same cache key.
+
+        Args:
+            patch: Raw diff patch content
+
+        Returns:
+            Normalized patch string
+        """
+        if not patch:
+            return ""
+
+        lines = patch.splitlines()
+        normalized = []
+        seen = set()
+
+        for line in lines:
+            # Skip empty lines
+            if not line.strip():
+                continue
+
+            # Get the meaningful content (strip +/- for diff lines)
+            if line.startswith("+"):
+                content = "+" + line.lstrip("+").strip()
+            elif line.startswith("-"):
+                content = "-" + line.lstrip("-").strip()
+            else:
+                content = line.strip()
+
+            # Skip duplicate content
+            if content in seen:
+                continue
+            seen.add(content)
+
+            # Keep hunk headers as-is
+            if line.startswith("@@"):
+                normalized.append(line)
+            else:
+                normalized.append(content)
+
+        return "\n".join(normalized)
 
     def _get_file_hash(self, filename: str, content: str) -> str:
         """Generate hash for file content.
@@ -51,7 +111,9 @@ class FileReviewCache:
         Returns:
             Hash string
         """
-        data = f"{filename}:{content}"
+        # Normalize patch for consistent hashing
+        normalized_content = self._normalize_patch(content)
+        data = f"{self.cache_namespace}:{filename}:{normalized_content}"
         return hashlib.sha256(data.encode()).hexdigest()[:16]
 
     def _get_cache_path(self, filename: str) -> Path:
@@ -65,7 +127,7 @@ class FileReviewCache:
         """
         # Use safe filename
         safe_filename = filename.replace("/", "_").replace("\\", "_")
-        return self.FILE_CACHE_DIR / f"{safe_filename}.json"
+        return self.file_cache_dir / f"{safe_filename}.json"
 
     def get(self, filename: str, patch: str) -> Optional[dict]:
         """Get cached review result for a file.
@@ -78,7 +140,7 @@ class FileReviewCache:
             Cached review result or None if not found/expired
         """
         cache_path = self._get_cache_path(filename)
-        
+
         if not cache_path.exists():
             return None
 
@@ -137,8 +199,8 @@ class FileReviewCache:
 
     def invalidate_all(self) -> None:
         """Invalidate all file review caches."""
-        if self.FILE_CACHE_DIR.exists():
-            for cache_file in self.FILE_CACHE_DIR.glob("*.json"):
+        if self.file_cache_dir.exists():
+            for cache_file in self.file_cache_dir.glob("*.json"):
                 cache_file.unlink()
 
     def get_stats(self) -> dict:
@@ -147,7 +209,7 @@ class FileReviewCache:
         Returns:
             Dictionary with cache stats
         """
-        if not self.FILE_CACHE_DIR.exists():
+        if not self.file_cache_dir.exists():
             return {"total": 0, "valid": 0, "expired": 0}
 
         total = 0
@@ -155,7 +217,7 @@ class FileReviewCache:
         expired = 0
         now = datetime.now()
 
-        for cache_file in self.FILE_CACHE_DIR.glob("*.json"):
+        for cache_file in self.file_cache_dir.glob("*.json"):
             total += 1
             try:
                 with open(cache_file) as f:
@@ -166,7 +228,8 @@ class FileReviewCache:
                     expired += 1
                 else:
                     valid += 1
-            except Exception:
+            except Exception as e:
+                logger.debug(f"Corrupt cache file skipped in stats: {cache_file} ({e})")
                 expired += 1
 
         return {"total": total, "valid": valid, "expired": expired}
@@ -175,29 +238,41 @@ class FileReviewCache:
 class CacheManager:
     """Manage project context cache and file review cache."""
 
-    CACHE_DIR = Path(".codereview-agent/cache")
-    CACHE_FILE = CACHE_DIR / "project-context.json"
-
-    def __init__(self, cache_ttl_days: int = 7, enable_file_cache: bool = True):
+    def __init__(
+        self,
+        cache_ttl_days: int = 7,
+        enable_file_cache: bool = True,
+        cache_dir: str = ".codereview-agent/cache",
+        cache_namespace: str = "default",
+    ):
         """Initialize cache manager.
 
         Args:
             cache_ttl_days: Project context cache time-to-live in days
             enable_file_cache: Enable file-level review caching
+            cache_dir: Directory for cache storage
+            cache_namespace: Namespace folded into the file-review cache key
+                so model/rule changes invalidate stale reviews.
         """
         self.cache_ttl_days = cache_ttl_days
+        self.cache_dir = Path(cache_dir)
+        self.cache_file = self.cache_dir / "project-context.json"
         self._ensure_cache_dir()
-        
+
         # Initialize file review cache
-        self.file_cache = FileReviewCache(cache_ttl_days) if enable_file_cache else None
+        self.file_cache = (
+            FileReviewCache(cache_ttl_days, cache_dir, cache_namespace=cache_namespace)
+            if enable_file_cache
+            else None
+        )
 
     def _ensure_cache_dir(self) -> None:
         """Ensure cache directory exists."""
-        self.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
 
     def get_cache_path(self) -> Path:
         """Get path to cache file."""
-        return self.CACHE_FILE
+        return self.cache_file
 
     def load(self) -> Optional[ProjectContext]:
         """Load cached project context if valid.
@@ -205,11 +280,11 @@ class CacheManager:
         Returns:
             Cached context if valid, None otherwise
         """
-        if not self.CACHE_FILE.exists():
+        if not self.cache_file.exists():
             return None
 
         try:
-            with open(self.CACHE_FILE) as f:
+            with open(self.cache_file) as f:
                 data = json.load(f)
 
             # Check if cache is expired
@@ -233,13 +308,15 @@ class CacheManager:
 
         self._ensure_cache_dir()
 
-        with open(self.CACHE_FILE, "w") as f:
+        tmp = self.cache_file.with_suffix(f".{os.getpid()}.tmp")
+        with open(tmp, "w") as f:
             json.dump(context.model_dump(), f, indent=2)
+        os.replace(tmp, self.cache_file)
 
     def invalidate(self) -> None:
         """Invalidate the cache."""
-        if self.CACHE_FILE.exists():
-            self.CACHE_FILE.unlink()
+        if self.cache_file.exists():
+            self.cache_file.unlink()
 
     def get_cache_info(self) -> dict:
         """Get information about the current cache.
@@ -247,28 +324,29 @@ class CacheManager:
         Returns:
             Cache info dict with timestamp and version
         """
-        if not self.CACHE_FILE.exists():
+        if not self.cache_file.exists():
             return {"exists": False}
 
         try:
-            stat = self.CACHE_FILE.stat()
+            stat = self.cache_file.stat()
             modified = datetime.fromtimestamp(stat.st_mtime)
 
             # Try to read version
             version = "unknown"
             try:
-                with open(self.CACHE_FILE) as f:
+                with open(self.cache_file) as f:
                     data = json.load(f)
                     version = data.get("version", "unknown")
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"Could not read version from cache: {e}")
 
             return {
                 "exists": True,
                 "modified_at": modified.isoformat(),
                 "version": version,
             }
-        except Exception:
+        except Exception as e:
+            logger.debug(f"Failed to read cache info: {e}")
             return {"exists": False}
 
     def is_valid(self) -> bool:
@@ -300,8 +378,8 @@ class VersionDetector:
                 with open(pkg_json) as f:
                     data = json.load(f)
                     return data.get("version")
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"Could not read version from package.json: {e}")
 
         # Check pyproject.toml (Python)
         pyproject = root_dir / "pyproject.toml"
@@ -315,8 +393,8 @@ class VersionDetector:
             except ImportError:
                 # tomli not installed, try manual parsing
                 pass
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"Could not read version from pyproject.toml: {e}")
 
         # Check setup.py, __init__.py version, etc.
         return None

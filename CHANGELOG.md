@@ -8,10 +8,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Unit tests for rule engine, cache, CLI, and output generation
+- Automated release workflow (`.github/workflows/release.yml`): tag-triggered, runs a self-contained quality gate (ruff + pytest), builds wheel/sdist, and publishes a GitHub Release with notes extracted from CHANGELOG.md. Pre-release tags (e.g. `v1.2.0-rc1`) are auto-marked as prerelease.
+- Project URLs (`Homepage`, `Repository`, `Changelog`, `Issues`) in `pyproject.toml` so built artifacts carry complete metadata.
+
+## [1.2.0] - 2026-06-18
+
+### Added
+- `pathspec` dependency and `ExcludeMatcher` for gitignore-style exclude patterns
+- File-review cache namespace (model + rules hash) so switching LLM or updating rules invalidates stale reviews
+- Robust JSON repair for LLM output via balanced-brace extraction (handles arbitrary nesting)
+- Test coverage for previously-untested `_repair_json_output` and exclude matching
+
+### Changed
+- `excludePatterns` now uses gitignore semantics (`**` recursion, `!` negation, directory anchoring) via `pathspec`
+- Fallback LLM instances are now cached per chain index instead of rebuilt on every invoke
+- Progress tracking in `review_files` uses a single tqdm bar over `asyncio.as_completed` (fixes double counting)
+- Silent `except Exception: pass` blocks in cache now emit debug logs
+
+### Fixed
+- Progress bar double-counting bug (inner `completed` counter + outer `pbar.update`)
+- Unreachable exception branch in `review_files` replaced with real exception guarding
+- JSON repair regex that silently truncated deeply-nested objects (`{"a":{"b":{"c":1}}}`)
+- `exclude_patterns` directory semantics (e.g. `dist/**` no longer over-matches `distrib/**`)
+- Analyzer system prompt crash on Python <3.12: literal `{}` in the JSON schema example were parsed as nested f-string replacement fields by LangChain's `ChatPromptTemplate`
+
+## [1.1.0] - 2026-04-04
+
+### Added
 - CI/CD pipeline with lint, type-check, test, and build stages
 - Dependabot configuration for dependency vulnerability scanning
 - CONTRIBUTING.md with development guidelines
+- Unit tests for rule engine, cache, CLI, and output generation
 
 ### Changed
 - Improved test coverage across core modules
@@ -53,5 +80,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Version History
 
+- [1.2.0](#120---2026-06-18) - Review pipeline optimizations and reliability fixes
+- [1.1.0](#110---2026-04-04) - CI/CD, dependency scanning, and test infrastructure
 - [1.0.0](#100---2024-03-08) - First stable release
 - [0.1.0](#010---initial-release) - Initial release
